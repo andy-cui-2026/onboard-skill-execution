@@ -7,6 +7,8 @@ SPDX-License-Identifier: GPL-3.0-only
 
 The Skill Execution SDK exposes the versioned Task and Skill Execution APIs to applications and the Skill SDK to skill authors. The reference Runtime hosts TaskExecutor and Skill Runtime in one Linux process with a shared SQLite store. The Onboard assembly supplies the bound listener, authenticated principal mappings, resolved release selections, observation providers, and resource limits.
 
+Start with [Build the Linux Runtime](#build-the-linux-runtime) or [Consume the public SDK](#consume-the-public-sdk).
+
 ## Read-only execution
 
 1. Read the host clock, admission epoch, and query policy with `Client::preflight`.
@@ -28,8 +30,8 @@ Skill authors return `ProgramOutput` and `CheckedVerdict` through the Wasm expor
 
 ## Consume the public SDK
 
-From a clean Linux checkout with Rustup, build and test both SDK archives with
-the toolchain pinned in `rust-toolchain.toml`:
+From a clean Linux checkout with Rustup, Bash, and a native linker, build and
+test both SDK archives with the toolchain pinned in `rust-toolchain.toml`:
 
 ```sh
 cargo fetch --locked
@@ -65,7 +67,10 @@ Use `onboard_task_api::client::Client::new` with the assembly-provided socket an
 
 Install `onboard-skill-execution-sdk` and its matching `onboard-task-api` package to drive individual executions, consume reports, or author a skill. The full SDK exposes the shared Task bindings and extends the same local client with Skill Execution calls.
 
-After checking the archive SHA-256 against the candidate manifest, unpack it into a directory in the consuming workspace.
+Use the Skill SDK and Task API archives from the same build. If you received
+them as artifacts, verify their SHA-256 checksums against the accompanying
+build record or checksum list. Unpack the Task API as shown above, then unpack
+the Skill SDK into the same consuming workspace.
 
 ```sh
 mkdir -p vendor/onboard-skill-execution-sdk
@@ -103,9 +108,10 @@ plan contract.
 
 ## Reproduce the first software slice
 
-On Linux, install Rustup, Python 3.12 and a C compiler. Run the SDK, Wasm and
-Runtime checks from the repository root. Only the fetch step needs network
-access after the toolchain and Wasm target are installed.
+On Linux, install Rustup, Bash, Python 3.12 or later, a C compiler, and a native
+linker. Run the SDK, Wasm, and Runtime checks from the repository root. Once
+the toolchain and Wasm target are installed, `--fetch` can download the locked
+Cargo dependencies. The remaining checks build from the local cache.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -282,11 +288,11 @@ first explicit Cancel retry. The original `cancel_release` keeps its own
 receipt. `cancel_recovery_release` reports the selected retry, or the latest
 one in a device query. Read one recorded original Cancel or retry by Release
 number with `Client::query_cancel_release`. A pending attempt can only be
-resolved on its own number. Control confirms the physical generation and stopped feedback before
-it can apply the explicit cancellation. The original Submit remains queryable
-in the original boot while explicit cancellation needs recovery. Its existing
-retention deadline applies again once cancellation and all device obligations
-settle.
+resolved on its own number. Robot Control checks the original grant and
+generation and reports the cancellation disposition. The original Submit
+remains queryable in the original boot while explicit cancellation needs
+recovery. Its existing retention deadline applies again once cancellation and
+all device obligations settle.
 
 `Client::query_device(execution_id)` reads the first Release in `release` and
 the follow-up number and receipt in `recovery_release`, including after a
@@ -365,12 +371,11 @@ Choose the direction from the installed, approved Library and Onboard Profile.
    `Client::query_device` to check the original device receipts independently
    of the effect verdict.
 
-The optional Robot Control integration check requires three external inputs:
-the provider executable, its matching build record and the exact HD1910 fixture
-pinned in [the fixture manifest](fixtures/control/assembly.Cargo.toml.in).
-The current Robot Control source tree contains a different revision of that fixture.
-Run this check when you have the pinned inputs. To retain the test Skill Wasm,
-pass an output directory to `ci/check.sh`.
+The optional Robot Control integration check uses a separately supplied Linux
+provider executable, its matching build record, and the exact HD1910 fixture
+pinned in [the fixture manifest](fixtures/control/assembly.Cargo.toml.in). The
+runner checks the pinned fixture digest. Pass an output directory to
+`ci/check.sh` to retain the Skill Wasm used by this check.
 
 ```sh
 python3 -B ci/control.py /absolute/path/to/robot-control \
@@ -389,38 +394,52 @@ Set `CONTROL_TARGET` and the Cargo target linker to cross-build the Skill test
 driver. Set `CONTROL_RUNNER` for the driver and `CONTROL_SERVICE_RUNNER` for the
 provider executable when either requires an emulator.
 
-To build the managed Runtime on Linux with an empty Cargo cache, prepare its
-pinned inputs, fetch its own lockfile, then run the offline release build:
+## Build the Linux Runtime
+
+Install Rustup, Bash, Python 3.12 or later, a C compiler, and a native linker.
+Rustup selects the toolchain pinned in `rust-toolchain.toml`. From the source
+root, prepare the bundled Robot Control SDK and fetch the dependencies locked
+in `runtime/Cargo.lock` before running the offline build.
 
 ```sh
 python3 -B ci/prepare.py
 cargo fetch --locked --manifest-path runtime/Cargo.toml
 ci/build_runtime.sh
+./target/release/onboard-skill-execution-runtime --version
 ```
 
-The local composition check
-uses the same production build settings and builds the host under
-`fixtures/read-only-host/` in its own Cargo workspace. To build for ARM64,
-install the locked Rust toolchain with the `aarch64-unknown-linux-gnu` target
-and select the cross compiler and linker:
+The native x86-64 build writes the Runtime to `target/release/`. Use
+`CARGO_TARGET_DIR` to choose another output directory. The [S2 Host](#s2-host)
+has its own build. To cross-build the Runtime for ARM64, add the Rust target
+and replace the compiler path below with the installed ARM64 Linux toolchain.
+The same compiler builds bundled SQLite and links the Runtime.
 
 ```sh
-CC_aarch64_unknown_linux_gnu=/usr/bin/aarch64-linux-gnu-gcc-15 \
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=/usr/bin/aarch64-linux-gnu-gcc-15 \
+rustup target add aarch64-unknown-linux-gnu
+aarch64_cc=/path/to/aarch64-linux-gnu-gcc
+CC_aarch64_unknown_linux_gnu="$aarch64_cc" \
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$aarch64_cc" \
   ci/build_runtime.sh --target aarch64-unknown-linux-gnu
 ```
 
-The build verifies the Robot Control SDK archive and prepares it with copies of the two public SDK source packages under the Runtime workspace. Cargo uses their relative package paths when deriving crate identities. The same build normalizes checkout and Cargo registry paths for both architectures. Set `CARGO_TARGET_DIR` to choose the build output directory.
+The build verifies the SDK archive under `inputs/` and prepares it alongside
+the two public SDK source packages. Cargo uses their relative package paths
+when deriving crate identities. The build normalizes checkout and Cargo
+registry paths for both architectures.
 
-Package both public SDKs from a clean checkout with `ci/package_sdks.sh` after `cargo fetch --locked`. The root workspace and its lock cover the two public SDKs. The Runtime has its own lock at `runtime/Cargo.lock` and prepares the pinned Robot Control SDK for its build.
+### Two-architecture assembly handoff
 
-For a release, use an x86-64 Linux build host, fetch protected `origin/main`,
-and check out the approved commit from it. Set up the ARM64 Rust target and
-linker used by `ci/build_runtime.sh`. Pass the original pinned Robot Control
-SDK archive and a new output directory:
+Use an x86-64 Linux build host and a clean checkout of the approved commit
+from protected `origin/main`. Set up the ARM64 Rust target and cross compiler
+as shown above, and ensure the root and Runtime Cargo caches are populated.
+Set `output` to a new directory under an existing parent. Pass the pinned
+Robot Control SDK archive from the checkout.
 
 ```sh
-python3 -B ci/board_intake.py --build-release "$output" --control-sdk "$control_sdk"
+CC_aarch64_unknown_linux_gnu="$aarch64_cc" \
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$aarch64_cc" \
+  python3 -B ci/board_intake.py --build-release "$output" \
+    --control-sdk inputs/onboard-robot-control-sdk-0.1.0.crate
 ```
 
 The command builds both SDKs and the ARM64 and x86-64 Runtime executables with
@@ -434,6 +453,8 @@ actual archives, the Runtime version comes from its own package manifest, and
 the wire and managed profile versions use the same data files as the Rust build.
 Use `python3 -B ci/board_intake.py "$output/handoff.json"` to verify the handoff
 and reproduce the Board records.
+
+## Check an installed profile
 
 From the verified installation root, qualify the resolved profile before starting
 the service:
@@ -488,24 +509,39 @@ policy replacement through `onboard policy deploy`.
 
 ## S2 Host
 
-The Node.js host uses the Harness and Cordis sources in `s2-host/harness.lock.json`. Check out that exact commit in a separate directory and use the Node.js version in `s2-host/package.json`.
+The Node.js host uses the Harness and Cordis sources pinned in
+[harness.lock.json](s2-host/harness.lock.json). Check out that exact commit in a
+separate directory and use the Node.js version in
+[package.json](s2-host/package.json).
 
 The bundle names source modules relative to the build's logical roots for Harness, host code, and locked npm dependencies. The build manifest records these module IDs, the source and dependency locks, and the output digests.
 
+Install the Wasm target listed in [Reproduce the first software slice](#reproduce-the-first-software-slice) before running the composition check.
+
 ```sh
 ci/s2_host.sh /absolute/path/to/deepseek-harness /absolute/path/to/s2-artifact
-S2_HOST_ARTIFACT=/absolute/path/to/s2-artifact ci/check.sh
+S2_HOST_ARTIFACT=/absolute/path/to/s2-artifact ci/check.sh --fetch
 ```
 
 Import `createS2Host` and `attachS2Service` from the artifact's `lib/host.mjs`. Pair the Runtime with the matching S2 Host for the private v2 decision socket. The bridge constructs the authorization attempt from the prompt and the fixed observation reference. The observation value is disclosed through the authorized read tool. Keep its adjacent package metadata and licenses with the bundle. The assembly supplies the selected release digest, Messages endpoint and model, credentials, clock and budgets. It binds the local socket in a directory restricted to the two service principals and supplies authorization and Recall callbacks. The matching Rust `S2DecisionPort` takes the socket path, pinned Memory asset revisions, and frame limit.
 
 `ci/s2_host.sh` also writes a deterministic archive at `<artifact-directory>.tar.gz`. The Onboard handoff archive contains the directory `onboard-s2-host-0.1.0/` containing `lib/host.mjs`, `package.json`, `build.json`, and `licenses/`. Verify the archive against its pinned digest and keep the directory together when installing it. The Harness uses the package metadata at `../package.json` relative to the executable. The assembly supplies the trusted authority adapter as a separate input with its own identity and settings.
 
-For a managed process, run
-`/absolute/path/to/s2-host/lib/host.mjs serve --config config/s2-host.json` with the locked Node.js version on the service's PATH. Set `Type=notify`, `NotifyAccess=all`, and `RuntimeDirectoryPreserve=no`. Give S2 Host its own RuntimeDirectory and restrict socket access to the trusted TaskExecutor and S2 Host identities. Keep the directory writable by its owning service. Readiness `S2 Host is ready` follows profile and credential validation, adapter initialization, and the listening socket. SIGTERM closes the listener and aborts outstanding attempts before the adapter closes. The supervisor owns the outer stop budget.
+For a managed process, set the service's `WorkingDirectory` to the installation
+root and run `/absolute/path/to/s2-host/lib/host.mjs serve --config config/s2-host.json`
+with the locked Node.js version on the service's PATH. Relative configuration
+and module paths use the Host process's working directory. Set `Type=notify`,
+`NotifyAccess=all`, and `RuntimeDirectoryPreserve=no`. Give S2 Host its own
+RuntimeDirectory and restrict socket access to the trusted TaskExecutor and S2
+Host identities. Keep the directory writable by its owning service. Readiness
+`S2 Host is ready` follows profile and credential validation, adapter
+initialization, and the listening socket. SIGTERM closes the listener and
+aborts outstanding attempts before the adapter closes. The supervisor owns
+the outer stop budget.
 
 For a Host installed alongside the Runtime, run
-`node /absolute/path/to/s2-host/lib/host.mjs check-config --config PATH`.
+`node /absolute/path/to/s2-host/lib/host.mjs check-config --config PATH` from
+the service's working directory.
 The report binds the exact profile bytes with `config_sha256` and returns the
 configured bridge as `s2_bridge_offer` with `socket_path`, `frame_bytes` and
 `release_digest`. It uses the same profile schema as `serve`. The offline check
@@ -521,7 +557,8 @@ common release digest from the approved Library asset.
 | `messages_endpoint`, `model`, `provider_user_id` | DeepSeek Messages URL ending in `/v1/messages`, model ID and authorized provider user ID. |
 | `credential_file` | Absolute path to the authorized provider credential. |
 | `max_tokens`, `context_window`, `idle_timeout_ms`, `max_attempts`, `max_requests`, `max_tool_calls`, `frame_bytes` | Positive limits selected by the assembly. The same bridge frame limit, including its newline, applies at the Runtime and Host, up to the private bridge contract maximum. |
-| `authority_module`, `authority_settings` | Canonical path to a trusted ESM provider adapter and its JSON settings. A relative path is resolved inside the installation root. |
+| `authority_module` | Canonical path to a trusted ESM provider adapter. Relative paths resolve from the Host process's working directory and must remain within it. |
+| `authority_settings` | Inline JSON value passed to the adapter's `createAuthority` function. |
 
 The managed adapter exports `createAuthority(settings)` and returns `authorize(scope, signal)`, `recall(subject, request, signal)` and optionally `close()`. The subject identifies the attempt, task and revision, principal, release, object, capability, and fixed observation and Memory references. The disclosure scope includes that subject as `attempt`, the stage, destination, purpose, recipient, previously delivered Memory references, and the tool name and fixed reference for a tool stage. The Host passes this reference scope to the adapter and retains full data for the approved model and TaskExecutor paths.
 
@@ -587,8 +624,12 @@ Set `value_type` to the Library's Boolean type using `name`, `version`,
 Robot Control must authorize the Skill process UID on the configured feedback
 endpoint and reserve a reader for it. Start Robot Control before Skill.
 Readiness confirms the stream identity, Library, store and Task API listener.
-An idle stream has no sample until Robot Control publishes feedback. A closed
-stream returns unavailable evidence. Restart Skill after restoring the endpoint.
+An idle stream has no sample until Robot Control publishes feedback. On a clean
+disconnect, the Runtime invalidates the cached sample and tries to reconnect to
+the configured endpoint within `limits.io_timeout_ms`. A replacement stream
+must confirm its binding and clock, then provide fresh feedback. If recovery
+fails or the stream is invalid, restore the endpoint and restart Skill to
+establish a new subscription.
 
 For a verified Walk or posture transition entry, use `kind: "walk_motion"` under its
 `observation_sources` key. Supply the absolute `socket_path`, Linux
