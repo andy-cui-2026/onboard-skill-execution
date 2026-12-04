@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[workspace]
+resolver = "3"
+
+[package]
+name = "skill-control-assembly-fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+onboard-skill-execution-runtime = { path = "../skill/runtime" }
+onboard-skill-execution-sdk = { path = "../skill/runtime/target/inputs/public-sdk/sdk" }
+onboard-robot-control-sdk = "=0.1.0"
+prost = "0.14"
+rustix = { version = "1.1", features = ["process", "time"] }
+serde_json = "1"
+sha2 = "0.10"
+wasmi = { version = "0.46", default-features = false, features = ["std"] }
+
+[package.metadata.robot-control]
+hd1910-fixture-source-commit = "491113b0b5b8465db5c1b41b3f5b3fda1be4741b"
+hd1910-fixture-sha256 = "f442dfffe642d8d262a561ddd3f95da64f382bbb969cad7fbbe181590d323e4f"

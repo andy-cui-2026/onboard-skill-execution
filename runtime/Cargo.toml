@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "onboard-skill-execution-runtime"
+description = "Onboard M3 reference task and skill execution runtime"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "GPL-3.0-only"
+repository = "https://github.com/mimicverse/onboard-skill-execution"
+publish = false
+
+[dependencies]
+onboard-robot-control-sdk = { version = "=0.1.0", path = "target/inputs/onboard-robot-control-sdk-134a381dcdc34453bda122c1f79b780609408996dcc96c23e6a9216237b94ac3" }
+onboard-skill-execution-sdk = { path = "target/inputs/public-sdk/sdk", version = "=0.1.0" }
+prost = "0.14"
+thiserror = "2"
+rusqlite = { version = "0.38", features = ["bundled"] }
+rustix = { version = "1.1", features = ["event", "fs", "net", "time"] }
+sha2 = "0.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+signal-hook = { version = "0.4", default-features = false }
+wasmi = { version = "0.46", default-features = false, features = ["std"] }
+
+[package.metadata.robot-control]
+source-commit = "f2ebbd115ddf6a8892f31b3ed0783412b27bdc42"
