@@ -464,14 +464,20 @@ impl Runtime {
         }
         // The worker must stage Acquire under the same Store before sending it.
         // A missing device record therefore needs no Control cancellation.
-        Ok(Outcome::Device(record.device.unwrap_or_else(|| {
-            DeviceAction {
-                execution_id,
-                revision: origin.revision,
-                locomotion_origin: Some(origin),
-                ..DeviceAction::default()
-            }
-        })))
+        let mut action = record.device.unwrap_or_else(|| DeviceAction {
+            execution_id,
+            revision: origin.revision,
+            locomotion_origin: Some(origin),
+            ..DeviceAction::default()
+        });
+        if self.bounded_simulation
+            && store::admissions_open(tx)?
+            && crate::device::reserve_manual_cancel(&mut action)?
+            && !store::record_device(tx, &action, None)?
+        {
+            return Err(Error::CorruptStore);
+        }
+        Ok(Outcome::Device(action))
     }
 
     fn query_execution(

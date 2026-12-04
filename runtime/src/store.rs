@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 mimicverse.ai
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::net::Shutdown;
@@ -64,7 +65,19 @@ pub(crate) struct Store {
 /// The device worker's live connection and exclusive settlement boundary.
 pub(crate) struct LocomotionOwner {
     pub(crate) execution_id: u64,
-    pub(crate) settling: bool,
+    pub(crate) settlement: Option<LocomotionSettlement>,
+}
+
+impl LocomotionOwner {
+    pub(crate) fn cancel_dispatched(&self) -> bool {
+        self.settlement == Some(LocomotionSettlement::ExplicitCancel { dispatched: true })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocomotionSettlement {
+    Protection,
+    ExplicitCancel { dispatched: bool },
 }
 
 pub(crate) struct DeviceLookup {
@@ -1352,6 +1365,27 @@ pub(crate) fn record_device(
     action: &DeviceAction,
     authorize_at: Option<u64>,
 ) -> Result<bool> {
+    let mut action = Cow::Borrowed(action);
+    if action.step == 0 && action.locomotion_origin.is_some() && action.cancel_release.is_none() {
+        // A worker may be saving an Acquire or Submit reply produced after
+        // the cancelling principal committed the original Cancel intent.
+        let prior: Option<Vec<u8>> = connection
+            .prepare_cached("SELECT device FROM executions WHERE id = ?1 AND revision = ?2")?
+            .query_row(
+                params![integer(action.execution_id)?, integer(action.revision)?],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(prior) = prior {
+            let stored = DeviceAction::decode(prior.as_slice())?;
+            if stored.locomotion_origin == action.locomotion_origin
+                && let Some(cancel) = stored.cancel_release
+            {
+                action.to_mut().cancel_release = Some(cancel);
+            }
+        }
+    }
     Ok(connection
         .prepare_cached(
             "UPDATE executions SET device = ?1 WHERE id = ?2 AND revision = ?3

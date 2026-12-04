@@ -224,6 +224,11 @@ pub struct DeviceAction {
     /// select an individual retry in `cancel_recovery_release`.
     #[prost(message, repeated, tag = "18")]
     pub cancel_recovery_history: Vec<DeviceSubmission>,
+    /// The live owner sent the original `cancel_release` on its Control connection
+    /// and is awaiting its disposition. This is a live projection, independent of
+    /// the provider outcome. It is absent from stored and historical readbacks.
+    #[prost(bool, tag = "19")]
+    pub cancel_dispatched_by_owner: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Enumeration)]

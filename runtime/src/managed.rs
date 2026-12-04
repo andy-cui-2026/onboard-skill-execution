@@ -498,6 +498,12 @@ impl PreparedProfile<PathBuf> {
                     .steps
                     .iter()
                     .map(|step| {
+                        let entry = &catalog[&step.entry_id];
+                        let verified = &entry.verified;
+                        let skill = verified.entry.as_ref().ok_or(Error::CorruptStore)?;
+                        let contract = &entry.contract;
+                        let target_type =
+                            contract.target_type.as_ref().ok_or(Error::CorruptStore)?;
                         let allowed_targets = step
                             .allowed_targets
                             .iter()
@@ -510,8 +516,25 @@ impl PreparedProfile<PathBuf> {
                             .collect::<Result<Vec<_>>>()?;
                         Ok(serde_json::json!({
                             "entry_id": step.entry_id,
+                            "entry_sha256": format_digest(&verified.entry_sha256),
                             "binding_id": step.binding_id,
                             "allowed_targets": allowed_targets,
+                            "contract": {
+                                "id": contract.id,
+                                "version": contract.version,
+                                "sha256": format_digest(&skill.contract_sha256),
+                                "role": contract.role,
+                                "applicable_scenario": contract.applicable_scenario,
+                                "predispatch_information": contract.predispatch_information,
+                                "exit_condition": contract.exit_condition,
+                                "target_type": {
+                                    "name": target_type.name,
+                                    "version": target_type.version,
+                                    "unit": target_type.unit,
+                                    "reference_frame": target_type.reference_frame,
+                                    "encoding": target_type.encoding,
+                                },
+                            },
                         }))
                     })
                     .collect::<Result<Vec<_>>>()?;

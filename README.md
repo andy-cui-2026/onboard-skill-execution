@@ -222,11 +222,23 @@ the original Control grant when it is confirmed. If cancellation precedes
 staging, the reply has operation number zero and no device receipts. A
 denied acquisition keeps its original receipt and completes cancellation
 without a Release. Retry with the same execution
-ID if the original session is still settling. The original handback and
-Cancel receipts remain individually queryable. Robot Control determines
-whether the same physical generation can act on the Cancel. If the first
-explicit Release returns a same-generation failed handback, the Runtime
-replies with that record and uses its existing device worker for one
+ID if the original session is still settling. For an approved Native
+simulation with a live owner, the owner sends the recorded Cancel on its
+existing connection before ordinary Release. Robot Control fences the
+original generation and verifies the simulation reset. A rejected or
+unconfirmed reset still follows the original protection path. Task
+withdrawal, disconnect, and managed shutdown retain ordinary protection.
+
+The Cancel reply and `query_device` can report `cancel_dispatched_by_owner`
+while the original worker awaits disposition after writing the Release on
+its owning connection. A Control `Pending` receipt also confirms that the
+provider received the operation. Query the same Release number with
+`query_cancel_release` for its recorded provider outcome. A reserved number
+alone can return `PendingReconciliation` while the original grant is settling.
+
+The original handback and Cancel receipts remain individually queryable.
+When a first Cancel sent after owner settlement returns a same-generation
+failed handback, the Runtime uses its existing device worker for one
 continuation. The continuation starts within the original reply deadline
 and receives its own bounded I/O exchange. It can stage only the first
 explicit recovery Release. Query the execution to read its disposition.
@@ -453,8 +465,14 @@ selected Control `dispatch`. Each binding reports the configured source's
 `motion_basis` with its machine, reference frame, reference point, calibration
 version, and lowercase calibration SHA-256. The Runtime checks measured windows
 against the same basis. Each method contains `contract_id`, `version`,
-and every ordered step's `entry_id`, `binding_id`, and validated
-`allowed_targets` in the managed Profile JSON shape. Its `decision` is
+and every ordered step's `entry_id`, `entry_sha256`, `binding_id`, and validated
+`allowed_targets` in the managed Profile JSON shape. Each step's `contract`
+reports the installed Entry's verified contract `id`, `version`, and `sha256`,
+its `role`, `applicable_scenario`, `predispatch_information`, and `exit_condition`,
+and the `target_type` fields `name`, `version`, `unit`, `reference_frame`, and
+numeric Task API `ValueEncoding` (`1` Boolean, `2` signed integer, `3` Walk
+target). The descriptions come from the checked Library. Control still checks
+live entry conditions when executing the step. The method's `decision` is
 `true` when a decision provider is configured and `null` otherwise. Asset paths
 within the working directory are relative to that directory. Other asset paths
 are absolute. Both lists are empty for a profile with no enabled motion. The
