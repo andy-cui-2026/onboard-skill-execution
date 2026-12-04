@@ -15,9 +15,10 @@ use onboard_skill_execution_sdk::wire::{FailureCode, Outcome};
 
 use super::{
     CachedOutcome, DeviceReadback, DeviceTarget, ReceiptOutcomes, Runtime, cached_outcome, control,
-    pending, save_outcome, store, unconfirmed, was_adopted,
+    pending, project_cancel_dispatch, save_outcome, store, unconfirmed, was_adopted,
 };
 use crate::local_io::DeadlineStream;
+use crate::store::LocomotionSettlement;
 use crate::{Error, Result, TaskMethod};
 
 /// The existing device worker owns this connection until the original grant closes.
@@ -40,9 +41,19 @@ impl LocomotionSession {
         io_timeout: Duration,
         request: &control::Request,
     ) -> io::Result<control::Outcome> {
+        self.call_after_send(io_timeout, request, || Ok(()))
+    }
+
+    fn call_after_send(
+        &mut self,
+        io_timeout: Duration,
+        request: &control::Request,
+        after_send: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<control::Outcome> {
         let result = self.socket.try_clone().and_then(|socket| {
             let mut stream = DeadlineStream::new(socket, io_timeout);
             control::RequestFrame::encode(request)?.write_to(&mut stream)?;
+            after_send()?;
             control::read_outcome(&mut stream)
         });
         if result.is_err() {
@@ -395,7 +406,7 @@ impl Runtime {
                 }
                 guard.live_locomotion = Some(store::LocomotionOwner {
                     execution_id: action.execution_id,
-                    settling: false,
+                    settlement: None,
                 });
             }
         }
@@ -427,18 +438,10 @@ impl Runtime {
         continuation: &mut Option<DeviceReadback>,
     ) -> Result<Outcome> {
         use crate::admission::failure;
-        if readback
-            .action
-            .cancel_release
-            .as_ref()
-            .is_some_and(|release| {
-                !unconfirmed(cached_outcome(
-                    &readback.outcomes.cancel,
-                    release.receipt.as_ref(),
-                ))
-            })
+        if let Some(outcome) =
+            self.wait_for_owner_cancel(readback.action.execution_id, deadline_ms)?
         {
-            return Ok(Outcome::Device(readback.action));
+            return Ok(outcome);
         }
         let owner = store::DeviceLookupOwner::Query(worker);
         let result = self.with_device_lookup(deadline_ms, owner, None, |socket, cutoff| {
@@ -452,15 +455,12 @@ impl Runtime {
                     let tx = guard.transaction()?;
                     let (mut action, writable) =
                         store::device_readback(&tx, readback.action.execution_id)?;
-                    if !cancel_needs_control(&action) {
+                    let outcomes = ReceiptOutcomes::default();
+                    if !cancel_needs_control(&action) || recorded_cancel(&action, &outcomes) {
                         return Ok(Outcome::Device(action));
                     }
-                    let outcomes = ReceiptOutcomes::default();
                     if !writable || settling {
-                        return Ok(failure(
-                            FailureCode::PendingReconciliation,
-                            "the original manual grant is still settling",
-                        ));
+                        return Ok(cancel_still_settling());
                     }
                     if !store::admissions_open(&tx)? || crate::now_ms() >= cutoff {
                         return Ok(failure(
@@ -474,16 +474,11 @@ impl Runtime {
                             "the original manual grant is unconfirmed",
                         ));
                     }
-                    let staged_here = action.cancel_release.is_none();
+                    reserve_manual_cancel(&mut action)?;
+                    let cancel = action.cancel_release.as_mut().ok_or(Error::CorruptStore)?;
+                    let staged_here = cancel.receipt.is_none();
                     if staged_here {
-                        // The original Release and handback recovery own the two prior numbers.
-                        action.cancel_release = Some(DeviceSubmission {
-                            operation: action
-                                .operation
-                                .checked_add(2)
-                                .ok_or(Error::CorruptStore)?,
-                            receipt: Some(pending()),
-                        });
+                        cancel.receipt = Some(pending());
                         if !store::record_device(&tx, &action, None)? {
                             return Err(Error::CorruptStore);
                         }
@@ -538,7 +533,7 @@ impl Runtime {
                     }
                     return Ok(Outcome::Device(action));
                 }
-                Ok(Outcome::Device(current.action))
+                Ok(cancel_still_settling())
             })())
         })?;
         match result {
@@ -550,16 +545,50 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn close_locomotion(&self, session: LocomotionSession) -> Result<()> {
-        let mut outcomes = ReceiptOutcomes::default();
-        let mut action = {
-            let mut guard = self.store.lock().map_err(|_| Error::Poisoned)?;
-            let owner = guard
+    fn wait_for_owner_cancel(&self, execution: u64, deadline_ms: u64) -> Result<Option<Outcome>> {
+        let mut guard = self.store.lock().map_err(|_| Error::Poisoned)?;
+        loop {
+            let (mut action, _) = store::device_readback(&guard.connection, execution)?;
+            let outcomes = ReceiptOutcomes::default();
+            if !cancel_needs_control(&action) || recorded_cancel(&action, &outcomes) {
+                return Ok(Some(Outcome::Device(action)));
+            }
+            let Some(owner) = guard
                 .live_locomotion
-                .as_mut()
-                .filter(|owner| owner.execution_id == session.origin.execution_id)
-                .ok_or(Error::CorruptStore)?;
-            owner.settling = true;
+                .as_ref()
+                .filter(|owner| owner.execution_id == execution)
+            else {
+                return Ok(None);
+            };
+            let remaining = deadline_ms.saturating_sub(crate::now_ms());
+            if remaining == 0
+                || self.stopping.load(std::sync::atomic::Ordering::Acquire)
+                || !store::admissions_open(&guard.connection)?
+                || action.cancel_release.is_none()
+                || manual_generation(&action, &outcomes).is_none()
+            {
+                return Ok(Some(cancel_still_settling()));
+            }
+            match owner.settlement {
+                Some(LocomotionSettlement::ExplicitCancel { dispatched: true }) => {
+                    project_cancel_dispatch(&mut action, true);
+                    return Ok(Some(Outcome::Device(action)));
+                }
+                Some(LocomotionSettlement::Protection) => return Ok(Some(cancel_still_settling())),
+                Some(LocomotionSettlement::ExplicitCancel { dispatched: false }) | None => {}
+            }
+            guard = self
+                .changed
+                .wait_timeout(guard, Duration::from_millis(remaining))
+                .map_err(|_| Error::Poisoned)?
+                .0;
+        }
+    }
+
+    pub(crate) fn close_locomotion(&self, mut session: LocomotionSession) -> Result<()> {
+        let mut outcomes = ReceiptOutcomes::default();
+        let (mut action, explicit) = {
+            let mut guard = self.store.lock().map_err(|_| Error::Poisoned)?;
             let tx = guard.transaction()?;
             let (mut original, _) = store::device_readback(&tx, session.origin.execution_id)?;
             if original.locomotion_origin.as_ref() != Some(&session.origin)
@@ -567,45 +596,131 @@ impl Runtime {
             {
                 return Err(Error::CorruptStore);
             }
-            if !session.disconnected {
+            let explicit = if self.bounded_simulation
+                && !self.stopping.load(std::sync::atomic::Ordering::Acquire)
+                && !session.disconnected
+                && store::admissions_open(&tx)?
+                && control::monotonic_ns() < session.claim.until.ns
+                && matches!(
+                    cached_outcome(&outcomes.acquisition, original.acquisition.as_ref()),
+                    Some(control::Outcome::ManualLocomotionGranted { grant, device_generation, .. })
+                        if (*grant, *device_generation) == (session.grant, session.generation)
+                ) {
+                original
+                    .cancel_release
+                    .as_mut()
+                    .filter(|cancel| cancel.receipt.is_none())
+                    .map(|cancel| {
+                        cancel.receipt = Some(pending());
+                        cancel.operation
+                    })
+            } else {
+                None
+            };
+            if !session.disconnected && explicit.is_none() {
                 original.release = Some(pending());
-                if !store::record_device(&tx, &original, None)? {
-                    return Err(Error::CorruptStore);
-                }
+            }
+            if !session.disconnected && !store::record_device(&tx, &original, None)? {
+                return Err(Error::CorruptStore);
             }
             tx.commit()?;
-            original
+            let owner = guard
+                .live_locomotion
+                .as_mut()
+                .filter(|owner| owner.execution_id == session.origin.execution_id)
+                .ok_or(Error::CorruptStore)?;
+            owner.settlement = Some(if explicit.is_some() {
+                LocomotionSettlement::ExplicitCancel { dispatched: false }
+            } else {
+                LocomotionSettlement::Protection
+            });
+            self.changed.notify_all();
+            (original, explicit)
         };
-        let LocomotionSession {
-            origin,
-            grant,
-            generation,
-            socket,
-            disconnected,
-            ..
-        } = session;
+        let (grant, generation) = (session.grant, session.generation);
         let same_handback = |outcome: &control::Outcome| {
             matches!(
                 outcome, control::Outcome::Closed { grant: closed, device_generation: Some(closed_generation), handed_back: true, .. }
                 if *closed == grant && *closed_generation == generation
             )
         };
-        if !disconnected {
-            let request = control::Request::Release {
-                number: action.operation,
-                target: control::ReleaseTarget::Grant(grant),
-            };
-            let mut stream = DeadlineStream::new(socket, self.limits.io_timeout);
-            let release = control::RequestFrame::encode(&request)
-                .and_then(|frame| frame.write_to(&mut stream))
-                .and_then(|()| control::read_outcome(&mut stream));
+        if let Some(number) = explicit {
+            let remaining = session
+                .claim
+                .until
+                .ns
+                .saturating_sub(control::monotonic_ns());
+            let result = session.call_after_send(
+                self.limits.io_timeout.min(Duration::from_nanos(remaining)),
+                &control::Request::Release {
+                    number,
+                    target: control::ReleaseTarget::CancelLocomotion(grant),
+                },
+                || {
+                    let mut guard = self
+                        .store
+                        .lock()
+                        .map_err(|_| io::Error::other(Error::Poisoned))?;
+                    let owner = guard
+                        .live_locomotion
+                        .as_mut()
+                        .filter(|owner| owner.execution_id == action.execution_id)
+                        .ok_or_else(|| io::Error::other(Error::CorruptStore))?;
+                    owner.settlement =
+                        Some(LocomotionSettlement::ExplicitCancel { dispatched: true });
+                    self.changed.notify_all();
+                    Ok(())
+                },
+            );
+            let accepted = result
+                .as_ref()
+                .is_ok_and(|reply| *reply == control::Outcome::Pending || same_handback(reply));
+            let confirmed_at_ms = result.as_ref().is_ok_and(same_handback).then(crate::now_ms);
+            if let Ok(reply) = result
+                && manual_cancel_outcome(Some((grant, generation)), &reply)
+            {
+                let cancel = action.cancel_release.as_mut().ok_or(Error::CorruptStore)?;
+                cancel.receipt = Some(save_outcome(&mut outcomes.cancel, Ok(reply)));
+            }
+            if !accepted && !session.disconnected {
+                action.release = Some(pending());
+            }
+            {
+                let mut guard = self.store.lock().map_err(|_| Error::Poisoned)?;
+                let owner = guard
+                    .live_locomotion
+                    .as_mut()
+                    .filter(|owner| owner.execution_id == session.origin.execution_id)
+                    .ok_or(Error::CorruptStore)?;
+                if !accepted {
+                    owner.settlement = Some(LocomotionSettlement::Protection);
+                }
+                if !store::record_device(&guard.connection, &action, None)? {
+                    return Err(Error::CorruptStore);
+                }
+                if let Some(received_at_ms) = confirmed_at_ms {
+                    guard.record_drain_handback_time(received_at_ms);
+                }
+                self.changed.notify_all();
+            }
+        }
+        if action.release.is_some() && !session.disconnected {
+            let release = session.call(
+                self.limits.io_timeout,
+                &control::Request::Release {
+                    number: action.operation,
+                    target: control::ReleaseTarget::Grant(grant),
+                },
+            );
             let confirmed_at_ms = release
                 .as_ref()
                 .is_ok_and(same_handback)
                 .then(crate::now_ms);
             action.release = Some(save_outcome(&mut outcomes.release, release));
             self.record_device_with_handback_time(&action, confirmed_at_ms)?;
-        };
+        }
+        let origin = session.origin;
+        drop(session.socket);
         let deadline_ms = crate::now_ms().saturating_add(millis(self.limits.io_timeout));
         self.settle_after_release(&mut action, &mut outcomes, deadline_ms, true)?;
         let mut guard = self.store.lock().map_err(|_| Error::Poisoned)?;
@@ -621,12 +736,38 @@ impl Runtime {
     }
 }
 
+fn recorded_cancel(action: &DeviceAction, outcomes: &ReceiptOutcomes) -> bool {
+    action.cancel_release.as_ref().is_some_and(|cancel| {
+        cached_outcome(&outcomes.cancel, cancel.receipt.as_ref())
+            .is_some_and(|reply| manual_cancel_outcome(manual_generation(action, outcomes), reply))
+    })
+}
+
+fn cancel_still_settling() -> Outcome {
+    crate::admission::failure(
+        FailureCode::PendingReconciliation,
+        "the original manual grant is still settling",
+    )
+}
+
 pub(crate) fn cancel_needs_control(action: &DeviceAction) -> bool {
     action.operation != 0
         && !matches!(
             cached_outcome(&CachedOutcome::new(), action.acquisition.as_ref()),
             Some(control::Outcome::Denied(_))
         )
+}
+
+pub(crate) fn reserve_manual_cancel(action: &mut DeviceAction) -> Result<bool> {
+    if !cancel_needs_control(action) || action.cancel_release.is_some() {
+        return Ok(false);
+    }
+    // The original Release and handback recovery own the two prior numbers.
+    action.cancel_release = Some(DeviceSubmission {
+        operation: action.operation.checked_add(2).ok_or(Error::CorruptStore)?,
+        receipt: None,
+    });
+    Ok(true)
 }
 
 pub(super) fn manual_generation(
@@ -653,6 +794,7 @@ pub(super) fn manual_cancel_outcome(
     outcome: &control::Outcome,
 ) -> bool {
     matches!(outcome, control::Outcome::Denied(_))
+        || (target.is_some() && *outcome == control::Outcome::Pending)
         || matches!(outcome, control::Outcome::Closed { grant, device_generation: Some(generation), .. }
             if target == Some((*grant, *generation)))
 }

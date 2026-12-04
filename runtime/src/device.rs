@@ -26,7 +26,9 @@ use crate::{Error, Result, Runtime, store};
 mod handback;
 pub(crate) use handback::RecoveryRequest;
 mod locomotion;
-pub(crate) use locomotion::{LocomotionSession, ManualCommand, cancel_needs_control};
+pub(crate) use locomotion::{
+    LocomotionSession, ManualCommand, cancel_needs_control, reserve_manual_cancel,
+};
 
 /// Resolved by Onboard for a qualified Skill Execution binding.
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -772,6 +774,17 @@ impl Runtime {
         deadline_ms: u64,
         worker: usize,
     ) -> Result<DeviceAction> {
+        if observed.action.cancel_release.is_some() {
+            let guard = self.store.lock().map_err(|_| Error::Poisoned)?;
+            if guard.live_locomotion.as_ref().is_some_and(|owner| {
+                owner.execution_id == observed.action.execution_id && owner.cancel_dispatched()
+            }) {
+                let (mut action, _) =
+                    store::device_readback(&guard.connection, observed.action.execution_id)?;
+                project_cancel_dispatch(&mut action, true);
+                return Ok(action);
+            }
+        }
         if !observed.needs_lookup() {
             return self.commit_readback(observed);
         }
@@ -845,7 +858,9 @@ impl Runtime {
             .live_locomotion
             .as_ref()
             .filter(|owner| owner.execution_id == observed.action.execution_id);
-        let session_settling = session_owner.is_some_and(|owner| owner.settling);
+        let session_settling = session_owner.is_some_and(|owner| owner.settlement.is_some());
+        let cancel_dispatched =
+            session_owner.is_some_and(store::LocomotionOwner::cancel_dispatched);
         let session_live = session_owner.is_some();
         let tx = guard.transaction()?;
         let (current, writable) = store::device_readback(&tx, observed.action.execution_id)?;
@@ -889,6 +904,7 @@ impl Runtime {
                 current.action.walk_control = walk_control;
             }
         }
+        project_cancel_dispatch(&mut current.action, cancel_dispatched);
         Ok(current.action)
     }
 
@@ -1287,6 +1303,16 @@ pub(crate) fn cancel_release_receipt(
     .or_else(|| handback::historical_cancel_receipt(action, number))
 }
 
+fn project_cancel_dispatch(action: &mut DeviceAction, dispatched: bool) {
+    action.cancel_dispatched_by_owner = dispatched
+        && action.cancel_release.as_ref().is_some_and(|cancel| {
+            cancel
+                .receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt.outcome.is_empty())
+        });
+}
+
 pub(crate) struct DeviceReadback {
     pub(crate) action: DeviceAction,
     outcomes: ReceiptOutcomes,
@@ -1309,9 +1335,11 @@ impl DeviceReadback {
         // A staged request can still need receipt lookup after a reboot.
         self.needs_lookup()
             || (current_boot
-                && handback::Recovery::Cancel
+                && (self.action.cancel_release.as_ref().is_some_and(|cancel| {
+                    cancel.receipt.is_none() && cancel_needs_control(&self.action)
+                }) || handback::Recovery::Cancel
                     .failed_target(&self.action)
-                    .is_some_and(|target| handback::Recovery::Cancel.can_attempt(self, target)))
+                    .is_some_and(|target| handback::Recovery::Cancel.can_attempt(self, target))))
     }
 
     fn needs_lookup(&self) -> bool {
@@ -1366,6 +1394,12 @@ impl ReceiptOutcomes {
             return false;
         }
         let acquired = cached_outcome(&self.acquisition, Some(acquisition));
+        if let Some(cancel) = &action.cancel_release
+            && cached_outcome(&self.cancel, cancel.receipt.as_ref())
+                .is_some_and(|reply| was_handed_back(reply) && grant_closure(acquired, reply))
+        {
+            return false;
+        }
         let released = cached_outcome(&self.release, action.release.as_ref());
         self.needs_grant_closure(action)
             || unconfirmed(acquired) && !released.is_some_and(was_handed_back)
@@ -1447,6 +1481,12 @@ fn operation_receipt<'a>(
 }
 
 fn merge_device_receipts(current: &mut DeviceReadback, observed: DeviceReadback) -> bool {
+    enum ReceiptUpdate {
+        Acquire,
+        Cancel,
+        Terminal,
+    }
+
     let DeviceReadback {
         action: current,
         outcomes: stored,
@@ -1466,27 +1506,27 @@ fn merge_device_receipts(current: &mut DeviceReadback, observed: DeviceReadback)
         return false;
     }
     let mut changed = false;
-    for (record, outcome, updated, update, acquire) in [
+    for (record, outcome, updated, update, operation) in [
         (
             &mut current.acquisition,
             &mut stored.acquisition,
             observed.acquisition,
             latest.acquisition,
-            true,
+            ReceiptUpdate::Acquire,
         ),
         (
             &mut current.submission,
             &mut stored.submission,
             observed.submission,
             latest.submission,
-            false,
+            ReceiptUpdate::Terminal,
         ),
         (
             &mut current.release,
             &mut stored.release,
             observed.release,
             latest.release,
-            false,
+            ReceiptUpdate::Terminal,
         ),
     ]
     .into_iter()
@@ -1502,7 +1542,7 @@ fn merge_device_receipts(current: &mut DeviceReadback, observed: DeviceReadback)
                     &mut stored.preparation,
                     step.receipt,
                     latest.preparation,
-                    false,
+                    ReceiptUpdate::Terminal,
                 )
             }),
     )
@@ -1518,7 +1558,7 @@ fn merge_device_receipts(current: &mut DeviceReadback, observed: DeviceReadback)
                     &mut stored.recovery,
                     step.receipt,
                     latest.recovery,
-                    false,
+                    ReceiptUpdate::Terminal,
                 )
             }),
     )
@@ -1534,7 +1574,7 @@ fn merge_device_receipts(current: &mut DeviceReadback, observed: DeviceReadback)
                     &mut stored.cancel,
                     latest_cancel.receipt,
                     latest.cancel,
-                    false,
+                    ReceiptUpdate::Cancel,
                 )
             }),
     )
@@ -1550,7 +1590,7 @@ fn merge_device_receipts(current: &mut DeviceReadback, observed: DeviceReadback)
                     &mut stored.cancel_recovery,
                     release.receipt,
                     latest.cancel_recovery,
-                    false,
+                    ReceiptUpdate::Terminal,
                 )
             }),
     ) {
@@ -1561,7 +1601,12 @@ fn merge_device_receipts(current: &mut DeviceReadback, observed: DeviceReadback)
         let latest = cached_outcome(&update, updated.as_ref());
         // A confirmed grant closure belongs to Acquire even when no original
         // Release succeeded. Leave that original Release intact.
-        if (acquire && latest.is_some_and(|latest| grant_closure(prior, latest)))
+        if (matches!(operation, ReceiptUpdate::Acquire)
+            && latest.is_some_and(|latest| grant_closure(prior, latest)))
+            || (matches!(operation, ReceiptUpdate::Cancel)
+                && record.is_some()
+                && prior.is_none()
+                && latest == Some(&control::Outcome::Pending))
             || (record.is_some() && unconfirmed(prior) && !unconfirmed(latest))
         {
             *record = updated;
@@ -1880,5 +1925,40 @@ mod tests {
             &mut DeviceReadback::new(snapshot),
             DeviceReadback::new(wrong_revision)
         ));
+    }
+
+    #[test]
+    fn cancel_dispatch_is_distinct_from_a_provider_receipt() {
+        let staged = DeviceAction {
+            cancel_release: Some(DeviceSubmission {
+                operation: 4,
+                receipt: Some(pending()),
+            }),
+            ..DeviceAction::default()
+        };
+        let mut projected = staged.clone();
+        project_cancel_dispatch(&mut projected, true);
+        assert!(projected.cancel_dispatched_by_owner);
+        assert_eq!(projected.cancel_release, staged.cancel_release);
+        project_cancel_dispatch(&mut projected, false);
+        assert_eq!(projected, staged);
+
+        let mut acknowledged = staged.clone();
+        acknowledged.cancel_release.as_mut().unwrap().receipt =
+            Some(receipt(&Ok(control::Outcome::Pending)));
+        project_cancel_dispatch(&mut acknowledged, true);
+        assert!(!acknowledged.cancel_dispatched_by_owner);
+
+        let mut current = DeviceReadback::new(staged.clone());
+        assert!(merge_device_receipts(
+            &mut current,
+            DeviceReadback::new(acknowledged.clone())
+        ));
+        assert_eq!(current.action, acknowledged);
+        assert!(!merge_device_receipts(
+            &mut current,
+            DeviceReadback::new(staged)
+        ));
+        assert_eq!(current.action, acknowledged);
     }
 }
