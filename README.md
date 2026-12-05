@@ -9,6 +9,10 @@ The Skill Execution SDK exposes the versioned Task and Skill Execution APIs to a
 
 Start with [Build the Linux Runtime](#build-the-linux-runtime) or [Consume the public SDK](#consume-the-public-sdk).
 
+## Contributing
+
+[Contribution guide](https://github.com/mimicverse/onboard/blob/main/CONTRIBUTING.md)
+
 ## Read-only execution
 
 1. Read the host clock, admission epoch, and query policy with `Client::preflight`.
