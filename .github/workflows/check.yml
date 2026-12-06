@@ -15,6 +15,16 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Fetch the locked Robot Control SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ONBOARD_SDK_RELEASE_TAG: ${{ vars.ONBOARD_SDK_RELEASE_TAG }}
+        run: |
+          : "${ONBOARD_SDK_RELEASE_TAG:?Set the Onboard SDK release tag}"
+          sdk_dir=$(mktemp -d "$RUNNER_TEMP/onboard-sdks.XXXXXX")
+          gh release download --repo mimicverse/onboard --dir "$sdk_dir" \
+            --pattern 'onboard-robot-control-sdk-*.crate' -- "$ONBOARD_SDK_RELEASE_TAG"
+          printf 'ONBOARD_SDK_DIR=%s\n' "$sdk_dir" >> "$GITHUB_ENV"
       - name: Install the locked Rust Wasm target
         run: rustup target add wasm32-unknown-unknown
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e

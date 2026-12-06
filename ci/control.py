@@ -96,7 +96,7 @@ def main():
         )
         (evidence / "inputs.sha256").write_text("".join(
             f"{digest(path)}  {path}\n"
-            for path in (root / "inputs" / sdk_archive.name, control, build_record, device, wasm)
+            for path in (sdk_archive, control, build_record, device, wasm)
         ))
         shutil.copy2(binary, evidence / binary.name)
         (evidence / "assembly.sha256").write_text(f"{digest(binary)}  {binary.name}\n")

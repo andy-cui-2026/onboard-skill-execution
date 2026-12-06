@@ -8,6 +8,7 @@ from fcntl import LOCK_EX, flock
 from hashlib import sha256
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import shutil
 import tarfile
@@ -70,7 +71,10 @@ def prepare(root):
     prefix = f"{SDK}-"
     if target.parent != inputs or not target.name.startswith(prefix):
         raise ValueError("Robot Control SDK must use its digest in the prepared package path")
-    path = root / "inputs" / f"{package}.crate"
+    location = os.environ.get("ONBOARD_SDK_DIR")
+    if not location or not Path(location).is_absolute():
+        raise ValueError("Set ONBOARD_SDK_DIR to the absolute path of the release SDK directory")
+    path = Path(location) / f"{package}.crate"
     data = path.read_bytes()
     digest = sha256(data).hexdigest()
     if digest != target.name.removeprefix(prefix):

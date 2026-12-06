@@ -458,7 +458,7 @@ mod tests {
                     )],
                 }
             };
-            control::send_observation(&mut provider, &feedback(1, false))?;
+            control::send_observation(&mut provider, &feedback(1, true))?;
             let gimbal_at = stamp();
             control::send_observation(
                 &mut provider,
@@ -515,8 +515,40 @@ mod tests {
                     },
                 )?;
             }
+            let standby_at = stamp();
+            let standby_feedback = control::StandbyFeedbackSample {
+                started_at: standby_at.clone(),
+                finished_at: standby_at.clone(),
+                valid_until: control::Deadline {
+                    boot: standby_at.boot.clone(),
+                    ns: standby_at.ns + 10_000_000,
+                },
+                synchronized: true,
+                samples: vec![(
+                    17,
+                    Some("fixture-joint".into()),
+                    control::JointObservation::Measured {
+                        first_observed_at: standby_at.clone(),
+                        last_observed_at: standby_at,
+                        position_rad: None,
+                        velocity_rad_per_s: None,
+                        torque_enabled: false,
+                        alarm: false,
+                    },
+                )],
+            };
+            for (sequence, sample) in [(5, Some(standby_feedback)), (6, None)] {
+                control::send_observation(
+                    &mut provider,
+                    &control::Observation::StandbyFeedback {
+                        sequence,
+                        binding: "fixture-binding".into(),
+                        sample,
+                    },
+                )?;
+            }
             if second_feedback {
-                control::send_observation(&mut provider, &feedback(5, true))?;
+                control::send_observation(&mut provider, &feedback(7, false))?;
             }
             drop(provider);
             let latest = Mutex::new(Err("no joint feedback"));
@@ -525,10 +557,10 @@ mod tests {
                 FeedEnd::Disconnected(true)
             ));
             let sample = latest.into_inner().unwrap().unwrap();
-            assert_eq!(sample.value, second_feedback);
+            assert_eq!(sample.value, !second_feedback);
             assert_eq!(
                 sample.transaction.request,
-                if second_feedback { 5 } else { 1 }
+                if second_feedback { 7 } else { 1 }
             );
         }
         Ok(())
@@ -583,6 +615,7 @@ impl JointFeed<'_> {
                 control::Observation::Feedback { sequence, .. }
                 | control::Observation::GimbalFeedback { sequence, .. }
                 | control::Observation::BodyFeedback { sequence, .. }
+                | control::Observation::StandbyFeedback { sequence, .. }
                 | control::Observation::TeachingFeedback { sequence, .. }
                 | control::Observation::TeachingEnded { sequence, .. }
                 | control::Observation::Receipt { sequence, .. } => sequence,
